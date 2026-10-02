@@ -14,6 +14,7 @@ Pods/
 
 # Claude Code
 CLAUDE.md
+AGENTS.md
 
 # Swift Package Manager
 .build/

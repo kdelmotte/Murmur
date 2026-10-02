@@ -63,8 +63,10 @@ final class AudioRecorder: ObservableObject {
     private var pcmBuffers: [Data] = []
     private var recordingFormat: AVAudioFormat?
 
-    /// Device UID selected by the user, or `nil` for the system default.
-    private var selectedDeviceUID: String?
+    let inputDevices: AudioInputDeviceManager
+
+    // Prevent queued tap callbacks from an old engine entering a later recording.
+    private var recordingID: UUID?
 
     /// Smoothing factor for the audio-level EMA (exponential moving average).
     /// Closer to 1.0 = more responsive, closer to 0.0 = smoother.
@@ -76,9 +78,12 @@ final class AudioRecorder: ObservableObject {
 
     // MARK: - Lifecycle
 
+    init(inputDevices: AudioInputDeviceManager? = nil) {
+        self.inputDevices = inputDevices ?? .shared
+    }
+
     deinit {
-        // Because the class is @MainActor-isolated we schedule cleanup
-        // but the engine will be deallocated regardless.
+        // Stop any remaining engine before releasing it.
         let engine = audioEngine
         audioEngine = nil
         engine?.stop()
@@ -86,125 +91,10 @@ final class AudioRecorder: ObservableObject {
 
     // MARK: - Public API
 
-    /// Returns the available audio input devices as (name, uid) tuples.
-    /// Uses the CoreAudio HAL to enumerate devices.
-    nonisolated func availableInputDevices() -> [(name: String, uid: String)] {
-        var propertySize: UInt32 = 0
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        // Ask how many devices exist.
-        var status = AudioObjectGetPropertyDataSize(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address,
-            0,
-            nil,
-            &propertySize
-        )
-        guard status == noErr else { return [] }
-
-        let deviceCount = Int(propertySize) / MemoryLayout<AudioDeviceID>.size
-        var deviceIDs = [AudioDeviceID](repeating: 0, count: deviceCount)
-
-        status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address,
-            0,
-            nil,
-            &propertySize,
-            &deviceIDs
-        )
-        guard status == noErr else { return [] }
-
-        var results: [(name: String, uid: String)] = []
-
-        for deviceID in deviceIDs {
-            // Check the device has input channels.
-            var inputAddress = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyStreamConfiguration,
-                mScope: kAudioDevicePropertyScopeInput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var bufferListSize: UInt32 = 0
-            status = AudioObjectGetPropertyDataSize(deviceID, &inputAddress, 0, nil, &bufferListSize)
-            guard status == noErr, bufferListSize > 0 else { continue }
-
-            let bufferListRaw = UnsafeMutableRawPointer.allocate(
-                byteCount: Int(bufferListSize),
-                alignment: MemoryLayout<AudioBufferList>.alignment
-            )
-            defer { bufferListRaw.deallocate() }
-            let bufferListPointer = bufferListRaw.bindMemory(to: AudioBufferList.self, capacity: 1)
-            status = AudioObjectGetPropertyData(deviceID, &inputAddress, 0, nil, &bufferListSize, bufferListPointer)
-            guard status == noErr else { continue }
-
-            let bufferList = UnsafeMutableAudioBufferListPointer(bufferListPointer)
-            let inputChannels = bufferList.reduce(0) { $0 + Int($1.mNumberChannels) }
-            guard inputChannels > 0 else { continue }
-
-            // Device name.
-            var nameAddress = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceNameCFString,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var name: CFString?
-            var nameSize = UInt32(MemoryLayout<CFString?>.size)
-            status = withUnsafeMutableBytes(of: &name) { nameBytes in
-                AudioObjectGetPropertyData(
-                    deviceID,
-                    &nameAddress,
-                    0,
-                    nil,
-                    &nameSize,
-                    nameBytes.baseAddress!
-                )
-            }
-            guard status == noErr, let name else { continue }
-
-            // Device UID.
-            var uidAddress = AudioObjectPropertyAddress(
-                mSelector: kAudioDevicePropertyDeviceUID,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var uid: CFString?
-            var uidSize = UInt32(MemoryLayout<CFString?>.size)
-            status = withUnsafeMutableBytes(of: &uid) { uidBytes in
-                AudioObjectGetPropertyData(
-                    deviceID,
-                    &uidAddress,
-                    0,
-                    nil,
-                    &uidSize,
-                    uidBytes.baseAddress!
-                )
-            }
-            guard status == noErr, let uid else { continue }
-
-            results.append((name: name as String, uid: uid as String))
-        }
-
-        return results
-    }
-
     /// Select a specific input device by its UID.
     /// Pass `nil` to revert to the system default.
     func selectInputDevice(uid: String?) throws {
-        guard let uid else {
-            selectedDeviceUID = nil
-            return
-        }
-
-        // Validate the UID exists in the current device list.
-        let devices = availableInputDevices()
-        guard devices.contains(where: { $0.uid == uid }) else {
-            throw AudioRecorderError.deviceSelectionFailed(uid: uid)
-        }
-        selectedDeviceUID = uid
+        try inputDevices.selectDevice(uid: uid ?? "")
     }
 
     /// Begin recording. Throws on failure.
@@ -214,13 +104,11 @@ final class AudioRecorder: ObservableObject {
         pcmBuffers.removeAll()
         peakAudioLevel = 0.0
 
+        // Explicitly bind every new engine to the current route. AVAudioEngine's
+        // implicit default can otherwise retain an old device after dock changes.
+        let deviceID = try inputDevices.resolveInputDeviceID()
         let engine = AVAudioEngine()
-        self.audioEngine = engine
-
-        // Apply device selection if needed.
-        if let uid = selectedDeviceUID {
-            try setAudioEngineInputDevice(engine: engine, uid: uid)
-        }
+        try setAudioEngineInputDevice(engine: engine, deviceID: deviceID)
 
         let inputNode = engine.inputNode
 
@@ -228,20 +116,13 @@ final class AudioRecorder: ObservableObject {
         // input node can actually service. AVAudioEngine requires the tap
         // format's channel count to match the input node's output bus.
         let hardwareFormat = inputNode.outputFormat(forBus: 0)
-        guard hardwareFormat.sampleRate > 0 else {
+        guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0 else {
             throw AudioRecorderError.inputNodeUnavailable
         }
 
-        // We request mono at the hardware sample rate for the tap, then
-        // use an AVAudioConverter to get to 16 kHz mono afterwards.
-        guard let tapFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: hardwareFormat.sampleRate,
-            channels: 1,
-            interleaved: false
-        ) else {
-            throw AudioRecorderError.formatConversionFailed
-        }
+        // Match the hardware channels as well as its sample rate. Convert to
+        // mono afterwards so stereo USB interfaces use a valid tap format.
+        let tapFormat = hardwareFormat
 
         guard let outputFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -256,21 +137,20 @@ final class AudioRecorder: ObservableObject {
         guard let converter else {
             throw AudioRecorderError.formatConversionFailed
         }
+        converter.downmix = true
 
         self.recordingFormat = outputFormat
 
         // Buffer size: ~100ms of audio at the hardware sample rate.
         let bufferSize: AVAudioFrameCount = AVAudioFrameCount(hardwareFormat.sampleRate * 0.1)
 
+        let recordingID = UUID()
+        self.recordingID = recordingID
+        let ratio = outputFormat.sampleRate / tapFormat.sampleRate
         inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: tapFormat) {
             [weak self] (buffer, _) in
-            guard let self else { return }
-
-            // --- RMS audio level ---
-            let level = Self.rmsLevel(from: buffer)
 
             // --- Sample-rate conversion to 16 kHz ---
-            let ratio = outputFormat.sampleRate / tapFormat.sampleRate
             let outputFrameCapacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1
 
             guard let convertedBuffer = AVAudioPCMBuffer(
@@ -291,6 +171,7 @@ final class AudioRecorder: ObservableObject {
             }
 
             guard error == nil, convertedBuffer.frameLength > 0 else { return }
+            let level = Self.rmsLevel(from: convertedBuffer)
 
             // Append raw Float32 PCM bytes.
             if let channelData = convertedBuffer.floatChannelData?[0] {
@@ -298,11 +179,11 @@ final class AudioRecorder: ObservableObject {
                 let data = Data(bytes: channelData, count: byteCount)
 
                 Task { @MainActor [weak self] in
-                    self?.pcmBuffers.append(data)
-                    self?.peakAudioLevel = max(self?.peakAudioLevel ?? 0, level)
-                    let smoothed = (self?.audioLevel ?? 0) * (1 - (self?.levelSmoothing ?? 0.3))
-                        + level * (self?.levelSmoothing ?? 0.3)
-                    self?.audioLevel = smoothed
+                    guard let self, self.recordingID == recordingID, self.isRecording else { return }
+                    self.pcmBuffers.append(data)
+                    self.peakAudioLevel = max(self.peakAudioLevel, level)
+                    self.audioLevel = self.audioLevel * (1 - self.levelSmoothing)
+                        + level * self.levelSmoothing
                 }
             }
         }
@@ -312,12 +193,13 @@ final class AudioRecorder: ObservableObject {
             try engine.start()
         } catch {
             inputNode.removeTap(onBus: 0)
-            audioEngine = nil
+            self.recordingID = nil
             throw AudioRecorderError.engineStartFailed(underlying: error)
         }
 
+        audioEngine = engine
         isRecording = true
-        logger.info("Recording started (device: \(self.selectedDeviceUID ?? "default"))")
+        logger.info("Recording started (device ID: \(deviceID), selection: \(self.inputDevices.selectedUID))")
     }
 
     /// Stop recording and return the captured audio as WAV-formatted `Data`.
@@ -326,6 +208,7 @@ final class AudioRecorder: ObservableObject {
     func stopRecording() -> Data? {
         guard isRecording, let engine = audioEngine else { return nil }
 
+        recordingID = nil
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         audioEngine = nil
@@ -344,7 +227,7 @@ final class AudioRecorder: ObservableObject {
         guard !rawPCM.isEmpty else { return nil }
 
         // Convert Float32 PCM to Int16 PCM and wrap in a WAV container.
-        let int16Data = float32ToInt16(rawPCM)
+        let int16Data = Self.float32ToInt16(rawPCM)
         let wav = wavData(from: int16Data, sampleRate: UInt32(format.sampleRate), channels: UInt16(format.channelCount))
         return wav
     }
@@ -352,38 +235,7 @@ final class AudioRecorder: ObservableObject {
     // MARK: - Device Selection (CoreAudio HAL)
 
     /// Point an AVAudioEngine's input node at a specific hardware device.
-    private nonisolated func setAudioEngineInputDevice(engine: AVAudioEngine, uid: String) throws {
-        // Resolve device ID from UID.
-        var deviceID = AudioDeviceID(0)
-        var uidCF: CFString? = uid as CFString
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDeviceForUID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = withUnsafeMutableBytes(of: &uidCF) { uidBytes in
-            withUnsafeMutableBytes(of: &deviceID) { deviceBytes in
-                var translation = AudioValueTranslation(
-                    mInputData: uidBytes.baseAddress!,
-                    mInputDataSize: UInt32(MemoryLayout<CFString?>.size),
-                    mOutputData: deviceBytes.baseAddress!,
-                    mOutputDataSize: UInt32(MemoryLayout<AudioDeviceID>.size)
-                )
-                var translationSize = UInt32(MemoryLayout<AudioValueTranslation>.size)
-                return AudioObjectGetPropertyData(
-                    AudioObjectID(kAudioObjectSystemObject),
-                    &address,
-                    0,
-                    nil,
-                    &translationSize,
-                    &translation
-                )
-            }
-        }
-        guard status == noErr, deviceID != 0 else {
-            throw AudioRecorderError.deviceSelectionFailed(uid: uid)
-        }
-
+    private nonisolated func setAudioEngineInputDevice(engine: AVAudioEngine, deviceID: AudioDeviceID) throws {
         // Set the device on the engine's input node's underlying audio unit.
         let inputNode = engine.inputNode
         guard let audioUnit = inputNode.audioUnit else {
@@ -399,7 +251,7 @@ final class AudioRecorder: ObservableObject {
             UInt32(MemoryLayout<AudioDeviceID>.size)
         )
         guard setStatus == noErr else {
-            throw AudioRecorderError.deviceSelectionFailed(uid: uid)
+            throw AudioRecorderError.engineStartFailed(underlying: NSError(domain: NSOSStatusErrorDomain, code: Int(setStatus)))
         }
     }
 
@@ -438,16 +290,18 @@ final class AudioRecorder: ObservableObject {
     }
 
     /// Convert Float32 sample data to Int16 (little-endian).
-    private func float32ToInt16(_ float32Data: Data) -> Data {
+    nonisolated static func float32ToInt16(_ float32Data: Data) -> Data {
         let sampleCount = float32Data.count / MemoryLayout<Float>.size
-        var int16Data = Data(capacity: sampleCount * MemoryLayout<Int16>.size)
+        var int16Data = Data(count: sampleCount * MemoryLayout<Int16>.size)
 
-        float32Data.withUnsafeBytes { rawBuffer in
-            guard let floatPointer = rawBuffer.baseAddress?.assumingMemoryBound(to: Float.self) else { return }
-            for i in 0..<sampleCount {
-                let clamped = max(-1.0, min(1.0, floatPointer[i]))
-                var sample = Int16(clamped * Float(Int16.max))
-                withUnsafeBytes(of: &sample) { int16Data.append(contentsOf: $0) }
+        float32Data.withUnsafeBytes { source in
+            int16Data.withUnsafeMutableBytes { destination in
+                for i in 0..<sampleCount {
+                    let value = source.loadUnaligned(fromByteOffset: i * MemoryLayout<Float>.size, as: Float.self)
+                    let clamped = max(-1.0, min(1.0, value))
+                    let sample = Int16(clamped * Float(Int16.max)).littleEndian
+                    destination.storeBytes(of: sample, toByteOffset: i * MemoryLayout<Int16>.size, as: Int16.self)
+                }
             }
         }
         return int16Data

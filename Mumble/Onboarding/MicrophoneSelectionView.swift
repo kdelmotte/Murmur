@@ -37,7 +37,7 @@ struct MicrophoneSelectionView: View {
             Text("Choose Your Microphone")
                 .font(.mumbleDisplay(size: 28))
 
-            Text("System Default works for most setups. Pick a specific mic if you use an external one.")
+            Text("System Default follows your Mac’s selected microphone when you connect or disconnect devices. You can also pick a specific mic.")
                 .font(.body)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -58,9 +58,6 @@ struct MicrophoneSelectionView: View {
                         Text(device.name)
                             .tag(device.uid)
                     }
-                }
-                .onChange(of: viewModel.selectedMicUID) { _, newValue in
-                    viewModel.selectMicDevice(uid: newValue)
                 }
 
                 Button {

@@ -49,8 +49,11 @@ final class OnboardingViewModel: ObservableObject {
 
     // MARK: - Microphone State
 
-    @AppStorage("selectedMicrophoneUID") var selectedMicUID: String = ""
-    @Published var availableMicDevices: [(name: String, uid: String)] = []
+    var selectedMicUID: String {
+        get { inputDevices.selectedUID }
+        set { selectMicDevice(uid: newValue) }
+    }
+    var availableMicDevices: [AudioInputDevice] { inputDevices.devices }
 
     // MARK: - Demo State
 
@@ -68,10 +71,12 @@ final class OnboardingViewModel: ObservableObject {
     let permissionManager: PermissionManager
     let keychainManager: KeychainManager
     let loginItemManager: LoginItemManager
+    private let inputDevices: AudioInputDeviceManager
 
     private let logger = STTLogger.shared
     private var permissionCancellable: AnyCancellable?
     private var apiKeyCancellable: AnyCancellable?
+    private var inputDevicesCancellable: AnyCancellable?
     private var validationTask: Task<Void, Never>?
 
     static let totalSteps = 7
@@ -81,11 +86,16 @@ final class OnboardingViewModel: ObservableObject {
     init(
         permissionManager: PermissionManager? = nil,
         keychainManager: KeychainManager = .shared,
-        loginItemManager: LoginItemManager = LoginItemManager()
+        loginItemManager: LoginItemManager = LoginItemManager(),
+        inputDevices: AudioInputDeviceManager? = nil
     ) {
         self.permissionManager = permissionManager ?? PermissionManager()
         self.keychainManager = keychainManager
         self.loginItemManager = loginItemManager
+        self.inputDevices = inputDevices ?? .shared
+
+        inputDevicesCancellable = self.inputDevices.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
 
         shortcutRecorder.onRecorded = { [weak self] binding in
             self?.currentShortcut = binding
@@ -369,18 +379,16 @@ final class OnboardingViewModel: ObservableObject {
 
     /// Re-enumerates available audio input devices and validates the stored UID.
     func refreshMicDevices() {
-        availableMicDevices = AudioRecorder().availableInputDevices()
-
-        // If the persisted UID no longer exists, fall back to system default.
-        if !selectedMicUID.isEmpty,
-           !availableMicDevices.contains(where: { $0.uid == selectedMicUID }) {
-            selectedMicUID = ""
-        }
+        inputDevices.refreshDevices()
     }
 
     /// Updates the selected microphone UID.
     func selectMicDevice(uid: String) {
-        selectedMicUID = uid
+        do {
+            try inputDevices.selectDevice(uid: uid)
+        } catch {
+            logger.warning("Failed to select microphone: \(error.localizedDescription)")
+        }
     }
 
     /// Human-readable name of the selected mic for the summary screen.
@@ -469,13 +477,8 @@ final class OnboardingViewModel: ObservableObject {
     }
 
     private func startDemoRecording() {
-        let recorder = AudioRecorder()
+        let recorder = AudioRecorder(inputDevices: inputDevices)
         demoAudioRecorder = recorder
-
-        // Apply the microphone the user selected in the onboarding mic step.
-        if !selectedMicUID.isEmpty {
-            try? recorder.selectInputDevice(uid: selectedMicUID)
-        }
 
         demoAudioLevelCancellable = recorder.$audioLevel
             .receive(on: RunLoop.main)

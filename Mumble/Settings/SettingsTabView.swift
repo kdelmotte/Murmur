@@ -159,9 +159,6 @@ struct SettingsTabView: View {
                         .tag(device.uid)
                 }
             }
-            .onChange(of: viewModel.selectedMicUID) { _, newValue in
-                viewModel.selectDevice(uid: newValue)
-            }
         } header: {
             HStack {
                 Text("Microphone")

@@ -89,11 +89,13 @@ final class SettingsViewModel: ObservableObject {
     @Published private var maskedAPIKeys: [TranscriptionProvider: String] = [:]
     @Published private var apiKeyStatuses: [TranscriptionProvider: APIKeyStatus] = [:]
 
-    /// UID of the currently selected microphone. Persisted across launches.
-    @AppStorage("selectedMicrophoneUID") var selectedMicUID: String = ""
+    /// Shared with the recorder so the picker always reflects its next input.
+    var selectedMicUID: String {
+        get { audioRecorder.inputDevices.selectedUID }
+        set { selectDevice(uid: newValue) }
+    }
 
-    /// Available audio input devices as (name, uid) pairs.
-    @Published var availableDevices: [(name: String, uid: String)] = []
+    var availableDevices: [AudioInputDevice] { audioRecorder.inputDevices.devices }
 
     /// Temporary key entry in the "Update Key" sheet.
     @Published var pendingAPIKey: String = ""
@@ -197,7 +199,9 @@ final class SettingsViewModel: ObservableObject {
             loadMaskedKeys()
         }
         refreshDevices()
-        applySelectedDevice()
+        audioRecorder.inputDevices.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
         bindDictationState()
         bindHistoryState()
     }
@@ -307,30 +311,17 @@ final class SettingsViewModel: ObservableObject {
 
     /// Re-enumerates available audio input devices.
     func refreshDevices() {
-        availableDevices = audioRecorder.availableInputDevices()
-
-        // If the persisted UID no longer exists, fall back to system default.
-        if !selectedMicUID.isEmpty,
-           !availableDevices.contains(where: { $0.uid == selectedMicUID }) {
-            selectedMicUID = ""
-        }
-    }
-
-    /// Applies the selected device UID to the AudioRecorder.
-    func applySelectedDevice() {
-        do {
-            let uid = selectedMicUID.isEmpty ? nil : selectedMicUID
-            try audioRecorder.selectInputDevice(uid: uid)
-        } catch {
-            STTLogger.shared.warning("Failed to select microphone: \(error.localizedDescription)")
-            alertMessage = error.localizedDescription
-        }
+        audioRecorder.inputDevices.refreshDevices()
     }
 
     /// Called when the user picks a new device in the dropdown.
     func selectDevice(uid: String) {
-        selectedMicUID = uid
-        applySelectedDevice()
+        do {
+            try audioRecorder.selectInputDevice(uid: uid.isEmpty ? nil : uid)
+        } catch {
+            STTLogger.shared.warning("Failed to select microphone: \(error.localizedDescription)")
+            alertMessage = error.localizedDescription
+        }
     }
 
     // MARK: - Transcription History

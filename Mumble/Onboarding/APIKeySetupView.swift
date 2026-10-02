@@ -8,28 +8,30 @@ struct APIKeySetupView: View {
     @FocusState private var isKeyFieldFocused: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Header
-            headerSection
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    headerSection
+                        .padding(.bottom, 24)
 
-            Spacer().frame(height: 32)
+                    apiKeyCard
 
-            // API key input card
-            apiKeyCard
-
-            Spacer().frame(height: 20)
-
-            // Test result
-            if let result = viewModel.keyTestResult {
-                testResultView(result)
-                    .transition(.asymmetric(
-                        insertion: .scale(scale: 0.95).combined(with: .opacity),
-                        removal: .opacity
-                    ))
-                    .animation(.spring(response: 0.4, dampingFraction: 0.8), value: viewModel.keyTestResult)
+                    if let result = viewModel.keyTestResult {
+                        testResultView(result)
+                            .padding(.top, 16)
+                            .id("keyTestResult")
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, 4)
             }
-
-            Spacer()
+            .onChange(of: viewModel.keyTestResult) { _, result in
+                if result != nil {
+                    withAnimation {
+                        proxy.scrollTo("keyTestResult", anchor: .bottom)
+                    }
+                }
+            }
         }
     }
 
@@ -40,13 +42,13 @@ struct APIKeySetupView: View {
             Image("MumbleIconAPIKey")
                 .resizable()
                 .scaledToFit()
-                .frame(height: 160)
+                .frame(height: 128)
                 .mascotGlow(color: .orange)
 
             Text("Connect a Provider")
                 .font(.mumbleDisplay(size: 28))
 
-            Text("Choose your transcription provider and model, then add the API key you want Mumble to use during dictation.")
+            Text("Choose your transcription provider and model, then add your API key.")
                 .font(.body)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -79,6 +81,7 @@ struct APIKeySetupView: View {
                 Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 6) {
@@ -131,7 +134,7 @@ struct APIKeySetupView: View {
     // MARK: - Test Result
 
     private func testResultView(_ result: KeyTestResult) -> some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .top, spacing: 10) {
             switch result {
             case .success:
                 Image(systemName: "checkmark.circle.fill")
@@ -152,6 +155,7 @@ struct APIKeySetupView: View {
                     .foregroundStyle(.red)
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .themedCard(accent: result == .success ? .green : .red)
     }
